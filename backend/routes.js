@@ -6,17 +6,21 @@ import jwt from "jsonwebtoken";
 import Message from "./Message.js";
 import Conversation from "./Conversation.js";
 import ChatReadStatus from "./ChatReadStatus.js";
+
 const router = express.Router();
 
-// GOOGLE OAUTH
+/* =========================
+   CONFIG
+   ========================= */
 const GOOGLE_CLIENT_ID =
   "742153767364-3e3qrs0uao6bofuk0ap8pf2psne88v2l.apps.googleusercontent.com";
 
 const client = new OAuth2Client(GOOGLE_CLIENT_ID);
-
-// JWT SECRET
 const JWT_SECRET = "collabify_secret_123";
 
+/* =========================
+   HELPERS
+   ========================= */
 const getOrCreateConversation = async (user1, user2) => {
   let conversation = await Conversation.findOne({
     members: { $all: [user1, user2] },
@@ -31,10 +35,9 @@ const getOrCreateConversation = async (user1, user2) => {
   return conversation;
 };
 
-// TEST ROUTE
-// router.get("/", (req, res) => res.send("Welcome to Collabify Backend"));
-
-/* ------------ REGISTER ------------ */
+/* =========================
+   AUTH
+   ========================= */
 router.post("/register", async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -48,31 +51,32 @@ router.post("/register", async (req, res) => {
 
     res.json({ message: "User registered", user: newUser });
   } catch (err) {
-    console.error("REGISTER ERROR:", err);
     res.status(500).json({ message: "Server error" });
   }
 });
 
-/* ------------ LOGIN ------------ */
 router.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    const existingUser = await User.findOne({ email });
-    if (!existingUser)
+    const user = await User.findOne({ email });
+    if (!user)
       return res.status(400).json({ message: "User does not exist" });
 
-    if (existingUser.password !== password)
+    if (user.password !== password)
       return res.status(400).json({ message: "Incorrect password" });
 
-    res.json({ message: "Login successful", user: existingUser });
+    res.json({ message: "Login successful", user });
   } catch (err) {
-    console.error("LOGIN ERROR:", err);
     res.status(500).json({ message: "Server error" });
   }
 });
 
-// -------- GET MISSED MESSAGE COUNT --------
+/* =========================
+   UNREAD / READ LOGIC
+   ========================= */
+
+// 🔥 GET MISSED MESSAGE COUNT (CORRECT)
 router.get("/messages/missed", async (req, res) => {
   try {
     const { chatId, chatType, userId } = req.query;
@@ -81,7 +85,6 @@ router.get("/messages/missed", async (req, res) => {
       return res.status(400).json({ message: "Missing fields" });
     }
 
-    // 1️⃣ Find or create read status
     let readStatus = await ChatReadStatus.findOne({
       userId,
       chatId,
@@ -93,31 +96,35 @@ router.get("/messages/missed", async (req, res) => {
         userId,
         chatId,
         chatType,
+        lastSeenAt: new Date(0),
       });
     }
 
-    // 2️⃣ Build message query based on chat type
-    let messageQuery = {
+    const query = {
       createdAt: { $gt: readStatus.lastSeenAt },
+      senderId: { $ne: userId }, // ✅ sender never gets unread
     };
 
     if (chatType === "group") {
-      messageQuery.groupId = chatId;
+      query.groupId = chatId;
     } else {
-      messageQuery.conversationId = chatId;
+      query.conversationId = chatId;
     }
 
-    const missedCount = await Message.countDocuments(messageQuery);
+   const missedCount = await Message.countDocuments({
+  createdAt: { $gt: readStatus.lastSeenAt },
+  senderId: { $ne: userId },
+  conversationId: chatId,
+});
 
     res.json({ missedCount });
   } catch (err) {
-    console.error("❌ MISSED COUNT ERROR:", err);
     res.status(500).json({ message: "Server error" });
   }
 });
 
-// -------- MARK CHAT AS SEEN --------
-router.post("/messages/mark-seen", async (req, res) => {
+// 🔥 MARK CHAT AS READ
+router.post("/messages/mark-read", async (req, res) => {
   try {
     const { chatId, chatType, userId } = req.body;
 
@@ -133,12 +140,13 @@ router.post("/messages/mark-seen", async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
-    console.error("❌ MARK SEEN ERROR:", err);
     res.status(500).json({ message: "Server error" });
   }
 });
 
-/* ------------ GOOGLE LOGIN ------------ */
+/* =========================
+   GOOGLE LOGIN
+   ========================= */
 router.post("/google-login", async (req, res) => {
   try {
     const { token } = req.body;
@@ -148,10 +156,7 @@ router.post("/google-login", async (req, res) => {
       audience: GOOGLE_CLIENT_ID,
     });
 
-    const payload = ticket.getPayload();
-    const email = payload.email;
-    const name = payload.name;
-    const picture = payload.picture;
+    const { email, name, picture } = ticket.getPayload();
 
     let user = await User.findOne({ email });
 
@@ -163,7 +168,6 @@ router.post("/google-login", async (req, res) => {
         password: null,
         authType: "google",
       });
-
       await user.save();
     }
 
@@ -171,162 +175,88 @@ router.post("/google-login", async (req, res) => {
       expiresIn: "7d",
     });
 
-    res.json({
-      message: "Google Login Successful",
-      user,
-      token: appToken,
-    });
+    res.json({ user, token: appToken });
   } catch (err) {
-    console.error("GOOGLE LOGIN ERROR:", err);
-    res.status(500).json({ message: "Google Login Failed" });
+    res.status(500).json({ message: "Google login failed" });
   }
 });
 
-// ---------------- FETCH DM MESSAGES ----------------
+/* =========================
+   DM MESSAGES
+   ========================= */
 router.get("/dm-messages/:conversationId/:userId", async (req, res) => {
   try {
     const { conversationId, userId } = req.params;
 
-    // 1️⃣ Check conversation exists
     const conversation = await Conversation.findById(conversationId);
-
-    if (!conversation) {
+    if (!conversation)
       return res.status(404).json({ message: "Conversation not found" });
-    }
 
-    // 2️⃣ SECURITY: allow only members
-    const isMember = conversation.members.some(
-      (id) => id.toString() === userId
-    );
-
-    if (!isMember) {
+    if (!conversation.members.some((id) => id.toString() === userId)) {
       return res.status(403).json({ message: "Access denied" });
     }
 
-    // 3️⃣ Fetch messages
-    const messages = await Message.find({
-      conversationId,
-    })
+    const messages = await Message.find({ conversationId })
       .populate("senderId", "email")
       .sort({ createdAt: 1 });
 
+    // 🔥 mark read on open
+    await ChatReadStatus.findOneAndUpdate(
+      { userId, chatId: conversationId, chatType: "dm" },
+      { lastSeenAt: new Date() },
+      { upsert: true }
+    );
+
     res.json(messages);
   } catch (err) {
-    console.error("❌ FETCH DM ERROR:", err);
     res.status(500).json({ message: "Server error" });
   }
 });
 
-/* ------------ GROUPS LIST ------------ */
+/* =========================
+   GROUPS
+   ========================= */
 router.get("/groups", async (req, res) => {
-  try {
-    const groups = await Group.find().populate("members", "email name");
-    res.json(groups);
-  } catch (err) {
-    console.error("GROUP ERROR:", err);
-    res.status(500).json({ message: "Error fetching groups" });
-  }
-});
-
-/* ------------ USERS LIST ------------ */
-router.get("/users", async (req, res) => {
-  try {
-    const users = await User.find({}, "email name picture");
-    res.json(users);
-  } catch (err) {
-    console.error("USERS ERROR:", err);
-    res.status(500).json({ message: "Error fetching users" });
-  }
+  const groups = await Group.find().populate("members", "email name");
+  res.json(groups);
 });
 
 router.post("/join-group", async (req, res) => {
-  console.log("JOIN GROUP BODY:", req.body);
+  const { userId, groupId } = req.body;
 
-  try {
-    const { userId, groupId } = req.body;
-    console.log("UserId:", userId, "GroupId:", groupId);
+  const group = await Group.findById(groupId);
+  if (!group) return res.status(400).json({ message: "Group not found" });
 
-    if (!userId || !groupId) {
-      console.log("❌ Missing fields");
-      return res.status(400).json({ message: "Missing userId or groupId" });
-    }
-
-    // 1️⃣ Check if user exists
-    const user = await User.findById(userId);
-    console.log("Found User:", user);
-
-    if (!user) {
-      console.log("❌ User not found");
-      return res.status(400).json({ message: "User not found" });
-    }
-
-    // 2️⃣ Check if group exists
-    const group = await Group.findById(groupId);
-    console.log("Found Group:", group);
-
-    if (!group) {
-      console.log("❌ Group not found");
-      return res.status(400).json({ message: "Group not found" });
-    }
-
-    // 3️⃣ FIX: Compare ObjectId properly
-    const alreadyMember = group.members.some(
-      (id) => id.toString() === userId.toString()
-    );
-
-    if (alreadyMember) {
-      console.log("❌ User already a member");
-      return res.status(400).json({ message: "Already joined group" });
-    }
-
-    // 4️⃣ Add user to group
-    group.members.push(userId);
-    await group.save();
-
-    console.log("✔ Joined successfully:", group);
-
-    res.json({ message: "Joined group", group });
-  } catch (err) {
-    console.error("JOIN GROUP ERROR:", err);
-    res.status(500).json({ message: "Server error" });
+  if (group.members.some((id) => id.toString() === userId)) {
+    return res.status(400).json({ message: "Already joined" });
   }
+
+  group.members.push(userId);
+  await group.save();
+
+  res.json({ message: "Joined group", group });
 });
 
 router.post("/group-msg", async (req, res) => {
-  console.log("📩 SAVE MESSAGE BODY:", req.body);
+  const { groupId, senderId, text } = req.body;
 
-  try {
-    const { groupId, senderId, text } = req.body;
-
-    if (!groupId || !senderId || !text) {
-      return res.status(400).json({ message: "Missing fields" });
-    }
-
-    const message = new Message({
-      groupId,
-      senderId,
-      text,
-    });
-
-    await message.save();
-
-    console.log("✅ MESSAGE SAVED:", message);
-
-    res.json({ message: "Message saved", data: message });
-  } catch (err) {
-    console.error("❌ SAVE MESSAGE ERROR:", err);
-    res.status(500).json({ message: "Server error" });
-  }
+  const message = await Message.create({ groupId, senderId, text });
+  res.json({ message: "Saved", data: message });
 });
 
-// -------- GET OR CREATE DM CONVERSATION --------
+router.get("/group-msg/:groupId", async (req, res) => {
+  const messages = await Message.find({ groupId: req.params.groupId })
+    .populate("senderId", "email")
+    .sort({ createdAt: 1 });
+
+  res.json(messages);
+});
+
+/* =========================
+   DM SEND
+   ========================= */
 router.post("/dm-conversation", async (req, res) => {
   const { user1, user2 } = req.body;
-
-  if (!user1 || !user2) {
-    return res.status(400).json({ message: "Missing users" });
-  }
-
   const conversation = await getOrCreateConversation(user1, user2);
   res.json(conversation);
 });
@@ -334,41 +264,15 @@ router.post("/dm-conversation", async (req, res) => {
 router.post("/dm-msg", async (req, res) => {
   const { senderId, receiverId, text } = req.body;
 
-  if (!senderId || !receiverId || !text) {
-    return res.status(400).json({ message: "Missing fields" });
-  }
-
   const conversation = await getOrCreateConversation(senderId, receiverId);
-
-  const message = new Message({
+  const message = await Message.create({
     senderId,
     conversationId: conversation._id,
     text,
   });
 
-  await message.save();
-
-  res.json({
-    message: "DM message saved",
-    conversationId: conversation._id,
-    data: message,
-  });
+  res.json({ message: "DM sent", data: message });
 });
 
-router.get("/group-msg/:groupId", async (req, res) => {
-  try {
-    const messages = await Message.find({
-      groupId: req.params.groupId,
-    })
-      .populate("senderId", "email")
-      .sort({ createdAt: 1 });
-
-    res.json(messages);
-  } catch (err) {
-    console.error("FETCH MESSAGE ERROR:", err);
-    res.status(500).json({ message: "Server error" });
-  }
-});
-
-
+/* ========================= */
 export default router;

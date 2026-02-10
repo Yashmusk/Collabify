@@ -11,7 +11,10 @@ const ChatWindow = ({ selectedChat }) => {
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [missedCount, setMissedCount] = useState(0);
+
   const [dividerIndex, setDividerIndex] = useState(null);
+  const [showDivider, setShowDivider] = useState(false);
+  const [dividerShownOnce, setDividerShownOnce] = useState(false); // 🔥 KEY
 
   /* =========================
      LOAD CHAT
@@ -21,13 +24,16 @@ const ChatWindow = ({ selectedChat }) => {
 
     setMessages([]);
     setConversationId(null);
-    setMissedCount(0);
     setDividerIndex(null);
+    setShowDivider(false);
+    setDividerShownOnce(false); // 🔥 reset per chat
+    setMissedCount(0);
 
     const loadChat = async () => {
       try {
         if (selectedChat.type === "group") {
           socket.emit("join_chat", selectedChat._id);
+
           const res = await axios.get(
             `http://localhost:5000/api/auth/group-msg/${selectedChat._id}`
           );
@@ -81,7 +87,6 @@ const ChatWindow = ({ selectedChat }) => {
      ========================= */
   useEffect(() => {
     if (!selectedChat?._id) return;
-
     if (selectedChat.type === "dm" && !conversationId) return;
 
     const fetchMissed = async () => {
@@ -106,32 +111,64 @@ const ChatWindow = ({ selectedChat }) => {
   }, [selectedChat?._id, conversationId]);
 
   /* =========================
-     CALCULATE DIVIDER (THE FIX)
+     CALCULATE DIVIDER (LOCKED)
      ========================= */
   useEffect(() => {
     if (messages.length === 0) return;
     if (missedCount === 0) return;
+    if (dividerShownOnce) return; // 🔥 NEVER AGAIN
 
     const index = messages.length - missedCount;
     setDividerIndex(index > 0 ? index : 0);
-  }, [messages.length, missedCount]);
+    setShowDivider(true);
+    setDividerShownOnce(true); // 🔒 lock
+  }, [messages.length, missedCount, dividerShownOnce]);
 
   /* =========================
-     SOCKET RECEIVE
+     AUTO HIDE + MARK READ
+     ========================= */
+  useEffect(() => {
+    if (!showDivider) return;
+
+    const markRead = async () => {
+      try {
+        await axios.post(
+          "http://localhost:5000/api/auth/messages/mark-read",
+          {
+            chatId:
+              selectedChat.type === "group"
+                ? selectedChat._id
+                : conversationId,
+            chatType: selectedChat.type,
+            userId: currentUserId,
+          }
+        );
+      } catch (err) {
+        console.error("Mark read failed", err);
+      }
+    };
+
+    markRead();
+
+    const timer = setTimeout(() => {
+      setShowDivider(false);
+    }, 5000);
+
+    return () => clearTimeout(timer);
+  }, [showDivider]);
+
+  /* =========================
+     SOCKET RECEIVE (IGNORE SELF)
      ========================= */
   useEffect(() => {
     const handler = (data) => {
-      if (
-        data.chatId === selectedChat?._id ||
-        data.chatId === conversationId
-      ) {
-        setMessages((prev) => [...prev, data]);
-      }
+      // ✅ Always add message
+      setMessages((prev) => [...prev, data]);
     };
 
     socket.on("receive_message", handler);
     return () => socket.off("receive_message", handler);
-  }, [selectedChat?._id, conversationId]);
+  }, []);
 
   /* =========================
      SEND MESSAGE
@@ -179,7 +216,7 @@ const ChatWindow = ({ selectedChat }) => {
       <Box sx={{ flexGrow: 1, overflowY: "auto", p: 2 }}>
         {messages.map((msg, i) => (
           <Box key={msg._id || i} sx={{ mb: 1 }}>
-            {i === dividerIndex && missedCount > 0 && (
+            {i === dividerIndex && showDivider && (
               <Box
                 sx={{
                   backgroundColor: "#EEF3FF",
